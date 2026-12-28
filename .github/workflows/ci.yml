@@ -1,0 +1,122 @@
+name: Flutter CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: "3.50.1"
+  JAVA_VERSION: "17"
+
+jobs:
+  quality:
+    name: Static Analysis & Unit Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Verify formatting (advisory)
+        continue-on-error: true
+        run: dart format --output=none --set-exit-if-changed lib test
+
+      - name: Run static analysis
+        run: flutter analyze --fatal-infos
+
+      - name: Run tests with coverage
+        run: flutter test --coverage
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: coverage/lcov.info
+          retention-days: 14
+
+  build_android:
+    name: Build & Audit Android APK
+    needs: quality
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build debug APK
+        run: flutter build apk --debug
+
+      - name: Build split-per-ABI release APKs
+        run: flutter build apk --release --split-per-abi
+
+      - name: Audit 16 KB ZIP and ELF alignment
+        run: |
+          APK="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
+          ZIPALIGN=$(find "$ANDROID_SDK_ROOT/build-tools" -name zipalign | sort -V | tail -n 1)
+          echo "Checking ZIP alignment with $ZIPALIGN..."
+          "$ZIPALIGN" -c -P 16 -v 4 "$APK"
+
+          LLVM_OBJDUMP=$(find "$ANDROID_SDK_ROOT/ndk" -name llvm-objdump | sort -V | tail -n 1)
+          if [ -n "$LLVM_OBJDUMP" ]; then
+            echo "Checking ELF LOAD segment alignment with $LLVM_OBJDUMP..."
+            TMP_DIR=$(mktemp -d)
+            unzip -q "$APK" "lib/arm64-v8a/*.so" -d "$TMP_DIR"
+            for so in "$TMP_DIR"/lib/arm64-v8a/*.so; do
+              echo "Inspecting $(basename "$so"):"
+              "$LLVM_OBJDUMP" -p "$so" | grep -E "LOAD.*align"
+              if "$LLVM_OBJDUMP" -p "$so" | grep -E "LOAD.*align 2\*\*(1[0-3]|[0-9])([^0-9]|$)"; then
+                echo "ERROR: $(basename "$so") is not 16 KB aligned!"
+                exit 1
+              fi
+            done
+            rm -rf "$TMP_DIR"
+          else
+            echo "llvm-objdump not found in NDK; skipping ELF segment check."
+          fi
+
+      - name: Upload Android APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: |
+            build/app/outputs/flutter-apk/app-debug.apk
+            build/app/outputs/flutter-apk/app-*-release.apk
+          retention-days: 14
